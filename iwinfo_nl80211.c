@@ -3736,7 +3736,15 @@ static int nl80211_get_hardware_id(const char *ifname, char *buf)
 		{ "subsystem_vendor", &id->subsystem_vendor_id },
 		{ "subsystem_device", &id->subsystem_device_id },
 		{ "../idVendor", &id->subsystem_vendor_id },
-		{ "../idProduct", &id->subsystem_device_id }
+		{ "../idProduct", &id->subsystem_device_id },
+		/*
+		 * ath6kl registers the phy on the USB device, not on the
+		 * interface. Its parent is a hub, which has these files too,
+		 * so the device's own IDs come last and replace the hub's.
+		 * An interface has no such files.
+		 */
+		{ "idVendor", &id->subsystem_vendor_id },
+		{ "idProduct", &id->subsystem_device_id }
 	};
 
 	memset(id, 0, sizeof(*id));
