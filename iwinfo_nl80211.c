@@ -1277,7 +1277,7 @@ static int nl80211_get_ssid_bssid_cb(struct nl_msg *msg, void *arg)
 			ie = nla_data(bss[NL80211_BSS_INFORMATION_ELEMENTS]);
 			ielen = nla_len(bss[NL80211_BSS_INFORMATION_ELEMENTS]);
 
-			while (ielen >= 2 && ielen >= ie[1])
+			while (ielen >= 2 && ielen >= ie[1] + 2)
 			{
 				if (ie[0] == 0)
 				{
@@ -2728,7 +2728,7 @@ static void nl80211_get_scanlist_ie(struct nlattr **bss,
 	static unsigned char ms_oui[3] = { 0x00, 0x50, 0xf2 };
 	int len;
 
-	while (ielen >= 2 && ielen >= ie[1])
+	while (ielen >= 2 && ielen >= ie[1] + 2)
 	{
 		switch (ie[0])
 		{
