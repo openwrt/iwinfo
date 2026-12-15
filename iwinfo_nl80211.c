@@ -2656,6 +2656,7 @@ static void nl80211_get_scancrypto(char *spec, struct iwinfo_crypto_entry *c)
 struct nl80211_scanlist {
 	struct iwinfo_scanlist_entry *e;
 	int len;
+	int max;
 };
 
 
@@ -2805,6 +2806,11 @@ static int nl80211_get_scanlist_cb(struct nl_msg *msg, void *arg)
 		return NL_SKIP;
 	}
 
+	/* The caller's buffer holds at most sl->max entries. Skip instead of
+	 * stopping, so the rest of the dump is still consumed from the socket. */
+	if (sl->len >= sl->max)
+		return NL_SKIP;
+
 	if (bss[NL80211_BSS_CAPABILITY])
 		caps = nla_get_u16(bss[NL80211_BSS_CAPABILITY]);
 	else
@@ -2863,7 +2869,10 @@ static int nl80211_get_scanlist_cb(struct nl_msg *msg, void *arg)
 
 static int nl80211_get_scanlist_nl(const char *ifname, char *buf, int *len)
 {
-	struct nl80211_scanlist sl = { .e = (struct iwinfo_scanlist_entry *)buf };
+	struct nl80211_scanlist sl = {
+		.e = (struct iwinfo_scanlist_entry *)buf,
+		.max = IWINFO_BUFSIZE / sizeof(struct iwinfo_scanlist_entry),
+	};
 
 	if (nl80211_request(ifname, NL80211_CMD_TRIGGER_SCAN, 0, NULL, NULL))
 		goto out;
