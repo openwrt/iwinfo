@@ -2665,6 +2665,10 @@ static void nl80211_get_scanlist_he_operation(unsigned char len,
 {
 	uint8_t offset = 6;
 
+	/* HE Operation Parameters, BSS Color Info, Basic HE-MCS And NSS Set */
+	if (len < offset)
+		return;
+
 	/* 6 GHz Operation Info not present */
 	if (!(ie[2] & 0x02))
 		return;
@@ -2689,11 +2693,12 @@ static void nl80211_get_scanlist_he_operation(unsigned char len,
 static void nl80211_get_scanlist_eht_operation(unsigned char len,
 		unsigned char *ie, struct iwinfo_scanlist_entry *e)
 {
-	/* EHT Operation Info not present */
-	if (!(ie[0] & 0x01))
+	/* EHT Operation Parameters, Basic EHT-MCS And NSS Set, EHT Operation Info */
+	if (len < 8)
 		return;
 
-	if (len < 8)
+	/* EHT Operation Info not present */
+	if (!(ie[0] & 0x01))
 		return;
 
 	e->eht_chan_info.chan_width = ie[5] & 0x07;
