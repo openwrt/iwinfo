@@ -2732,11 +2732,154 @@ static void nl80211_get_scancrypto(char *spec, struct iwinfo_crypto_entry *c)
 }
 
 
+struct nl80211_freq_range {
+	uint32_t start;
+	uint32_t end;
+};
+
+struct nl80211_radio_ranges {
+	uint32_t radio_mask;
+	struct nl80211_freq_range ranges[16];
+	size_t count;
+	bool overflow;
+};
+
 struct nl80211_scanlist {
 	struct iwinfo_scanlist_entry *e;
 	int len;
 	int max;
+	struct nl80211_radio_ranges ranges;
 };
+
+static int nl80211_get_radio_freq_ranges_cb(struct nl_msg *msg, void *arg)
+{
+	struct nl80211_radio_ranges *rr = arg;
+	struct nlattr **attr = nl80211_parse(msg);
+	struct nlattr *r;
+	int rem;
+
+	static const struct nla_policy freq_policy[NL80211_WIPHY_RADIO_FREQ_ATTR_MAX + 1] = {
+		[NL80211_WIPHY_RADIO_FREQ_ATTR_START] = { .type = NLA_U32 },
+		[NL80211_WIPHY_RADIO_FREQ_ATTR_END]   = { .type = NLA_U32 },
+	};
+
+	if (!attr[NL80211_ATTR_WIPHY_RADIOS])
+		return NL_SKIP;
+
+	nla_for_each_nested(r, attr[NL80211_ATTR_WIPHY_RADIOS], rem)
+	{
+		struct nlattr *ra;
+		int ra_rem;
+		uint32_t idx = 0;
+		bool has_idx = false;
+
+		nla_for_each_nested(ra, r, ra_rem)
+		{
+			if (nla_type(ra) == NL80211_WIPHY_RADIO_ATTR_INDEX &&
+			    nla_len(ra) >= (int)sizeof(uint32_t))
+			{
+				idx = nla_get_u32(ra);
+				has_idx = true;
+				break;
+			}
+		}
+
+		if (!has_idx || idx >= 32 || !(rr->radio_mask & (1U << idx)))
+			continue;
+
+		nla_for_each_nested(ra, r, ra_rem)
+		{
+			struct nlattr *fr[NL80211_WIPHY_RADIO_FREQ_ATTR_MAX + 1];
+			uint32_t start, end;
+			bool exists = false;
+			size_t i;
+
+			if (nla_type(ra) != NL80211_WIPHY_RADIO_ATTR_FREQ_RANGE)
+				continue;
+
+			if (nla_parse_nested(fr, NL80211_WIPHY_RADIO_FREQ_ATTR_MAX,
+			                     ra, freq_policy))
+				continue;
+
+			if (!fr[NL80211_WIPHY_RADIO_FREQ_ATTR_START] ||
+			    !fr[NL80211_WIPHY_RADIO_FREQ_ATTR_END])
+				continue;
+
+			start = nla_get_u32(fr[NL80211_WIPHY_RADIO_FREQ_ATTR_START]);
+			end = nla_get_u32(fr[NL80211_WIPHY_RADIO_FREQ_ATTR_END]);
+
+			for (i = 0; i < rr->count; i++)
+			{
+				if (rr->ranges[i].start == start &&
+				    rr->ranges[i].end == end)
+				{
+					exists = true;
+					break;
+				}
+			}
+
+			if (exists)
+				continue;
+
+			if (rr->count >= ARRAY_SIZE(rr->ranges))
+			{
+				rr->overflow = true;
+				return NL_SKIP;
+			}
+
+			rr->ranges[rr->count].start = start;
+			rr->ranges[rr->count].end = end;
+			rr->count++;
+		}
+	}
+
+	return NL_SKIP;
+}
+
+static void nl80211_get_radio_freq_ranges(const char *ifname,
+                                          struct nl80211_radio_ranges *rr)
+{
+	struct nl80211_msg_conveyor *cv;
+	uint32_t features;
+	int flags;
+
+	if (!rr->radio_mask)
+		return;
+
+	features = nl80211_get_protocol_features(ifname);
+	flags = features & NL80211_PROTOCOL_FEATURE_SPLIT_WIPHY_DUMP ? NLM_F_DUMP : 0;
+
+	cv = nl80211_msg(ifname, NL80211_CMD_GET_WIPHY, flags);
+	if (!cv)
+		return;
+
+	if (flags)
+		NLA_PUT_FLAG(cv->msg, NL80211_ATTR_SPLIT_WIPHY_DUMP);
+
+	nl80211_send(cv, nl80211_get_radio_freq_ranges_cb, rr);
+	return;
+
+nla_put_failure:
+	nl80211_free(cv);
+}
+
+static bool nl80211_freq_in_ranges(const struct nl80211_radio_ranges *rr,
+                                   uint32_t mhz)
+{
+	uint64_t khz = (uint64_t)mhz * 1000ULL;
+	size_t i;
+
+	if (!rr->count || rr->overflow)
+		return true;
+
+	for (i = 0; i < rr->count; i++)
+	{
+		if (khz >= rr->ranges[i].start && khz <= rr->ranges[i].end)
+			return true;
+	}
+
+	return false;
+}
 
 
 static void nl80211_get_scanlist_he_operation(unsigned char len,
@@ -2890,6 +3033,11 @@ static int nl80211_get_scanlist_cb(struct nl_msg *msg, void *arg)
 		return NL_SKIP;
 	}
 
+	if (bss[NL80211_BSS_FREQUENCY] &&
+	    !nl80211_freq_in_ranges(&sl->ranges,
+	                            nla_get_u32(bss[NL80211_BSS_FREQUENCY])))
+		return NL_SKIP;
+
 	/* The caller's buffer holds at most sl->max entries. Skip instead of
 	 * stopping, so the rest of the dump is still consumed from the socket. */
 	if (sl->len >= sl->max)
@@ -2957,6 +3105,10 @@ static int nl80211_get_scanlist_nl(const char *ifname, char *buf, int *len)
 		.e = (struct iwinfo_scanlist_entry *)buf,
 		.max = IWINFO_BUFSIZE / sizeof(struct iwinfo_scanlist_entry),
 	};
+
+	sl.ranges.radio_mask = nl80211_get_vif_radio_mask(ifname);
+	if (sl.ranges.radio_mask)
+		nl80211_get_radio_freq_ranges(ifname, &sl.ranges);
 
 	if (nl80211_request(ifname, NL80211_CMD_TRIGGER_SCAN, 0, NULL, NULL))
 		goto out;
