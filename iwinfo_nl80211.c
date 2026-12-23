@@ -402,15 +402,31 @@ static int nl80211_phy_idx_from_phy(const char *opt)
 	return nl80211_readint(buf);
 }
 
-static int nl80211_phy_idx_from_uci(const char *name)
+static int nl80211_phy_idx_from_uci(const char *name, int *radio)
 {
 	struct uci_section *s;
 	const char *opt;
 	int idx = -1;
 
+	if (radio)
+		*radio = -1;
+
 	s = iwinfo_uci_get_radio(name, "mac80211");
 	if (!s)
 		goto out;
+
+	if (radio)
+	{
+		opt = uci_lookup_option_string(uci_ctx, s, "radio");
+		if (opt && *opt)
+		{
+			char *end;
+			long val = strtol(opt, &end, 10);
+
+			if (end != opt && *end == '\0' && val >= 0 && val < 32)
+				*radio = (int)val;
+		}
+	}
 
 	opt = uci_lookup_option_string(uci_ctx, s, "path");
 	idx = nl80211_phy_idx_from_path(opt);
@@ -460,7 +476,7 @@ static struct nl80211_msg_conveyor * nl80211_msg(const char *ifname,
 	{
 		phyidx = nl80211_phy_idx_from_phy(ifname);
 		if (phyidx < 0)
-			phyidx = nl80211_phy_idx_from_uci(ifname);
+			phyidx = nl80211_phy_idx_from_uci(ifname, NULL);
 	}
 
 	/* Valid ifidx must be greater than 0 */
@@ -807,9 +823,30 @@ nla_put_failure:
 	return NULL;
 }
 
+static int nl80211_get_vif_radio_mask_cb(struct nl_msg *msg, void *arg)
+{
+	uint32_t *mask = arg;
+	struct nlattr **tb = nl80211_parse(msg);
+
+	if (tb[NL80211_ATTR_VIF_RADIO_MASK])
+		*mask = nla_get_u32(tb[NL80211_ATTR_VIF_RADIO_MASK]);
+
+	return NL_SKIP;
+}
+
+static uint32_t nl80211_get_vif_radio_mask(const char *ifname)
+{
+	uint32_t mask = 0;
+
+	nl80211_request(ifname, NL80211_CMD_GET_INTERFACE, 0,
+	                nl80211_get_vif_radio_mask_cb, &mask);
+
+	return mask;
+}
+
 static char * nl80211_phy2ifname(const char *ifname)
 {
-	int ifidx = -1, cifidx, lmode = 1, clmode, phyidx;
+	int ifidx = -1, cifidx, lmode = 1, clmode, phyidx, radio = -1, exact = 0;
 	char buffer[512];
 	static char nif[IFNAMSIZ] = { 0 };
 	DIR *d;
@@ -821,7 +858,7 @@ static char * nl80211_phy2ifname(const char *ifname)
 
 	phyidx = nl80211_phy_idx_from_phy(ifname);
 	if (phyidx < 0)
-		phyidx = nl80211_phy_idx_from_uci(ifname);;
+		phyidx = nl80211_phy_idx_from_uci(ifname, &radio);
 	if (phyidx < 0)
 		return NULL;
 
@@ -831,6 +868,8 @@ static char * nl80211_phy2ifname(const char *ifname)
 	{
 		while ((e = readdir(d)) != NULL)
 		{
+			int cexact = 0;
+
 			snprintf(buffer, sizeof(buffer),
 			         "/sys/class/net/%s/phy80211/index", e->d_name);
 			if (nl80211_readint(buffer) != phyidx)
@@ -843,16 +882,33 @@ static char * nl80211_phy2ifname(const char *ifname)
 			if (cifidx < 0)
 				continue;
 
+			if (radio >= 0)
+			{
+				uint32_t cmask = nl80211_get_vif_radio_mask(e->d_name);
+				uint32_t rbit = 1U << radio;
+
+				if (cmask && !(cmask & rbit))
+					continue;
+
+				cexact = (cmask == rbit);
+				if (ifidx >= 0 && cexact < exact)
+					continue;
+			}
+
 			snprintf(buffer, sizeof(buffer),
 			         "/sys/class/net/%s/link_mode", e->d_name);
 			clmode = nl80211_readint(buffer);
 
-			/* prefer non-supplicant-based devices */
-			if ((ifidx < 0) || (cifidx < ifidx) || ((lmode == 1) && (clmode != 1)))
+			/* prefer interfaces bound exclusively to the requested radio,
+			 * and non-supplicant-based devices */
+			if ((ifidx < 0) || (cexact > exact) ||
+			    (cifidx < ifidx) || ((lmode == 1) && (clmode != 1)))
 			{
 				ifidx = cifidx;
 				lmode = clmode;
+				exact = cexact;
 				strncpy(nif, e->d_name, sizeof(nif) - 1);
+				nif[sizeof(nif) - 1] = '\0';
 			}
 		}
 
@@ -1144,39 +1200,62 @@ static int __nl80211_wpactl_query(const char *ifname, ...)
 	__nl80211_wpactl_query(ifname, ##__VA_ARGS__, NULL)
 
 
+static int nl80211_ifadd_req(const char *ifname, const char *nif,
+                             uint32_t radio_mask)
+{
+	struct nl80211_msg_conveyor *req;
+
+	req = nl80211_msg(ifname, NL80211_CMD_NEW_INTERFACE, 0);
+	if (!req)
+		return -ENOMEM;
+
+	NLA_PUT_STRING(req->msg, NL80211_ATTR_IFNAME, nif);
+	NLA_PUT_U32(req->msg, NL80211_ATTR_IFTYPE, NL80211_IFTYPE_STATION);
+
+	if (radio_mask)
+		NLA_PUT_U32(req->msg, NL80211_ATTR_VIF_RADIO_MASK, radio_mask);
+
+	return nl80211_send(req, NULL, NULL);
+
+nla_put_failure:
+	nl80211_free(req);
+	return -ENOMEM;
+}
+
 static char * nl80211_ifadd(const char *ifname)
 {
 	char path[PATH_MAX];
 	static char nif[IFNAMSIZ] = { 0 };
-	struct nl80211_msg_conveyor *req;
+	uint32_t radio_mask = 0;
+	int radio = -1;
 	FILE *sysfs;
 
-	req = nl80211_msg(ifname, NL80211_CMD_NEW_INTERFACE, 0);
-	if (req)
+	if (!ifname)
+		return NULL;
+
+	if (nl80211_is_ifname(ifname))
+		radio_mask = nl80211_get_vif_radio_mask(ifname);
+	else if (nl80211_phy_idx_from_uci(ifname, &radio) >= 0 && radio >= 0)
+		radio_mask = 1U << radio;
+
+	snprintf(nif, sizeof(nif), "tmp.%s", ifname);
+
+	if (nl80211_ifadd_req(ifname, nif, radio_mask) < 0)
 	{
-		snprintf(nif, sizeof(nif), "tmp.%s", ifname);
-
-		NLA_PUT_STRING(req->msg, NL80211_ATTR_IFNAME, nif);
-		NLA_PUT_U32(req->msg, NL80211_ATTR_IFTYPE, NL80211_IFTYPE_STATION);
-
-		nl80211_send(req, NULL, NULL);
-
-		snprintf(path, sizeof(path) - 1,
-		         "/proc/sys/net/ipv6/conf/%s/disable_ipv6", nif);
-
-		if ((sysfs = fopen(path, "w")) != NULL)
-		{
-			fwrite("0\n", 1, 2, sysfs);
-			fclose(sysfs);
-		}
-
-		return nif;
-
-	nla_put_failure:
-		nl80211_free(req);
+		if (!radio_mask || nl80211_ifadd_req(ifname, nif, 0) < 0)
+			return NULL;
 	}
 
-	return NULL;
+	snprintf(path, sizeof(path) - 1,
+	         "/proc/sys/net/ipv6/conf/%s/disable_ipv6", nif);
+
+	if ((sysfs = fopen(path, "w")) != NULL)
+	{
+		fwrite("0\n", 1, 2, sysfs);
+		fclose(sysfs);
+	}
+
+	return nif;
 }
 
 static void nl80211_ifdel(const char *ifname)
@@ -3838,7 +3917,7 @@ static int nl80211_lookup_phyname(const char *section, char *buf)
 	else if (!strncmp(section, "macaddr=", 8))
 		idx = nl80211_phy_idx_from_macaddr(section + 8);
 	else
-		idx = nl80211_phy_idx_from_uci(section);
+		idx = nl80211_phy_idx_from_uci(section, NULL);
 
 	if (idx < 0)
 		return -1;
