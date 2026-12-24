@@ -1234,10 +1234,24 @@ static int nl80211_get_macaddr_cb(struct nl_msg *msg, void *arg)
 	struct nl80211_ssid_bssid *sb = arg;
 	struct nlattr **tb = nl80211_parse(msg);
 
-	if (tb[NL80211_ATTR_MAC]) {
+	if (!tb[NL80211_ATTR_IFTYPE] || !tb[NL80211_ATTR_MAC] ||
+	    nla_len(tb[NL80211_ATTR_MAC]) != sizeof(sb->bssid) - 1)
+		return NL_SKIP;
+
+	switch (nla_get_u32(tb[NL80211_ATTR_IFTYPE]))
+	{
+	case NL80211_IFTYPE_AP:
+	case NL80211_IFTYPE_AP_VLAN:
+	case NL80211_IFTYPE_WDS:
+	case NL80211_IFTYPE_MONITOR:
+	case NL80211_IFTYPE_MESH_POINT:
+	case NL80211_IFTYPE_P2P_GO:
 		sb->bssid[0] = 1;
 		memcpy(sb->bssid + 1, nla_data(tb[NL80211_ATTR_MAC]),
 		       sizeof(sb->bssid) - 1);
+		break;
+	default:
+		break;
 	}
 
 	return NL_SKIP;
@@ -1260,8 +1274,7 @@ static int nl80211_get_ssid_bssid_cb(struct nl_msg *msg, void *arg)
 	    nla_parse_nested(bss, NL80211_BSS_MAX, tb[NL80211_ATTR_BSS],
 	                     bss_policy) ||
 	    !bss[NL80211_BSS_BSSID] ||
-	    !bss[NL80211_BSS_STATUS] ||
-	    !bss[NL80211_BSS_INFORMATION_ELEMENTS])
+	    !bss[NL80211_BSS_STATUS])
 	{
 		return NL_SKIP;
 	}
@@ -1274,6 +1287,9 @@ static int nl80211_get_ssid_bssid_cb(struct nl_msg *msg, void *arg)
 
 		if (sb->ssid)
 		{
+			if (!bss[NL80211_BSS_INFORMATION_ELEMENTS])
+				return NL_SKIP;
+
 			ie = nla_data(bss[NL80211_BSS_INFORMATION_ELEMENTS]);
 			ielen = nla_len(bss[NL80211_BSS_INFORMATION_ELEMENTS]);
 
@@ -1288,11 +1304,16 @@ static int nl80211_get_ssid_bssid_cb(struct nl_msg *msg, void *arg)
 				ielen -= ie[1] + 2;
 				ie += ie[1] + 2;
 			}
+			return NL_SKIP;
 		}
 		else
 		{
-			sb->bssid[0] = 1;
-			memcpy(sb->bssid + 1, nla_data(bss[NL80211_BSS_BSSID]), 6);
+			if (nla_len(bss[NL80211_BSS_BSSID]) == sizeof(sb->bssid) - 1)
+			{
+				sb->bssid[0] = 1;
+				memcpy(sb->bssid + 1, nla_data(bss[NL80211_BSS_BSSID]),
+				       sizeof(sb->bssid) - 1);
+			}
 			return NL_SKIP;
 		}
 
